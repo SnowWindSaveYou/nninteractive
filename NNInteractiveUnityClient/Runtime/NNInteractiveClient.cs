@@ -75,10 +75,12 @@ namespace NNInteractiveUnity
             yield return SendJson($"/sessions/{sessionId}/segments/{segmentId}/reset", JsonUtility.ToJson(req), onSuccess, onError);
         }
 
-        /// <summary>Undo the most recent successful interaction on a segment. Restores the previous
-        /// mask/revision from a server-side snapshot (no re-inference). Refuses while a job is running
-        /// for the segment — cancel it first. Returns the updated segment (check result_mask_id /
-        /// current_mask_id for the restored mask).</summary>
+        /// <summary>Undo the most recent prompt-level step on a segment. Drops prompts submitted
+        /// after the last successful revision; otherwise pops that revision and restores the
+        /// previous mask/revision server-side without re-running inference. In-flight work for the
+        /// segment is canceled by the request. Returns the updated segment: <c>current_mask_id</c>
+        /// is the restored mask (null when back at the empty state) and <c>removed_prompt_count</c>
+        /// is how many prompts were removed.</summary>
         public IEnumerator UndoSegment(string sessionId, string segmentId, Action<SegmentResponse> onSuccess, Action<string> onError)
         {
             yield return SendJson($"/sessions/{sessionId}/segments/{segmentId}/undo", "{}", onSuccess, onError);

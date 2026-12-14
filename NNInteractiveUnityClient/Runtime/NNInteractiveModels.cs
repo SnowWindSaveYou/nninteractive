@@ -106,6 +106,9 @@ namespace NNInteractiveUnity
         public string state;
         public int current_revision;
         public string current_mask_id;
+        /// <summary>Prompts removed by an undo response (0 for other responses). A batch
+        /// request can carry several clicks, so the client pops this many history entries.</summary>
+        public int removed_prompt_count;
         public string created_at;
         public string updated_at;
     }

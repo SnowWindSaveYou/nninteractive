@@ -21,6 +21,7 @@ from .models import (
     MaskRecord,
     PromptRecord,
     SegmentRecord,
+    SegmentRevisionRecord,
     SegmentState,
     SessionRecord,
     SessionStage,
@@ -224,6 +225,11 @@ class SegmentationService:
                 segment.prompts.clear()
             if clear_masks and segment.current_mask_id:
                 self._mask_arrays.pop(segment.current_mask_id, None)
+            # A reset destroys the revision chain, so the undo history can never be
+            # restored from it again; drop the cached arrays it was holding on to.
+            for revision_record in segment.revisions:
+                self._mask_arrays.pop(revision_record.mask_id, None)
+            segment.revisions.clear()
             segment.state = SegmentState.EMPTY
             segment.current_revision = 0
             segment.current_mask_id = None
@@ -247,6 +253,128 @@ class SegmentationService:
                     session_id, segment_id, exc,
                 )
         return segment
+
+    def undo_segment(self, session_id: str, segment_id: str) -> tuple[SegmentRecord, int]:
+        """Undo the most recent prompt-level step of a segment.
+
+        Two cases, checked in order:
+
+        1. Prompts were submitted after the last successful revision (pending,
+           in-flight or failed requests that produced no mask). Those are discarded;
+           the segment keeps its current mask and revision.
+        2. Otherwise the last successful revision is popped and the segment falls
+           back to the revision before it (possibly the empty state).
+
+        The inference engine is rebuilt from the remaining prompts without running
+        inference: reset its interactions, seed the target buffer with the mask being
+        restored to, then re-add every remaining prompt with ``run_prediction=False``.
+        That reproduces the accumulated interaction state (coordinates, polarity and
+        the per-prompt intensity decay) exactly, because the SDK's intensity only
+        depends on how many interactions preceded each one.
+
+        The rebuild is submitted to the same single-worker executor as inference, so
+        it runs after any in-flight job has finished (the job was invalidated first)
+        and before any job submitted afterwards.
+
+        Returns the segment and how many prompts were removed, so a client that
+        batches several clicks into one request can pop the matching history entries.
+        """
+        session = self.get_session(session_id)
+        segment = self.get_segment(session_id, segment_id)
+        if session.state != SessionState.READY:
+            raise conflict("SESSION_NOT_READY", "session is not ready", {"state": session.state.value})
+        with self._lock:
+            last_revision = segment.revisions[-1] if segment.revisions else None
+            baseline = last_revision.prompt_count if last_revision is not None else 0
+            pending = max(0, len(segment.prompts) - baseline)
+            popped_revision: SegmentRevisionRecord | None = None
+            if pending > 0:
+                # Stale tail: whatever those prompts produced was never accepted.
+                removed_prompt_count = pending
+                del segment.prompts[baseline:]
+            elif last_revision is not None:
+                segment.revisions.pop()
+                popped_revision = last_revision
+                previous = segment.revisions[-1] if segment.revisions else None
+                previous_count = previous.prompt_count if previous is not None else 0
+                removed_prompt_count = last_revision.prompt_count - previous_count
+                del segment.prompts[previous_count:]
+                segment.current_revision = previous.revision if previous is not None else 0
+                segment.current_mask_id = previous.mask_id if previous is not None else None
+            else:
+                raise conflict("NOTHING_TO_UNDO", "segment has no prompts to undo", {"segment_id": segment_id})
+
+            # Anything queued or running refers to prompts that no longer exist.
+            segment.latest_request_seq += 1
+            undo_seq = segment.latest_request_seq
+            self._cancel_segment_jobs_locked(segment, exclude_job_id=None)
+            segment.latest_job_id = None
+            segment.state = SegmentState.INFERENCING
+            segment.updated_at = utc_now()
+            if popped_revision is not None:
+                self._mask_arrays.pop(popped_revision.mask_id, None)
+            previous_mask = self._mask_arrays.get(segment.current_mask_id) if segment.current_mask_id else None
+            restore_prompts = list(segment.prompts)
+            future = self._executor.submit(
+                self.engine.restore_state,
+                session_id=session_id,
+                segment_id=segment_id,
+                shape_zyx=list(session.image.shape_zyx),
+                prompts=restore_prompts,
+                previous_mask=previous_mask,
+            )
+
+        # Wait outside the lock: the worker may still be draining a canceled job and
+        # needs the lock to retire it.
+        try:
+            future.result(timeout=300)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "engine.restore_state failed session_id=%s segment_id=%s", session_id, segment_id
+            )
+            with self._lock:
+                if segment.latest_request_seq == undo_seq:
+                    segment.state = (
+                        SegmentState.READY if segment.current_mask_id else
+                        SegmentState.HAS_PROMPTS if segment.prompts else
+                        SegmentState.EMPTY
+                    )
+                    segment.updated_at = utc_now()
+                    self._publish_event_locked(session_id, "segment.updated", self._segment_payload(segment))
+            raise ServiceError(
+                500,
+                "UNDO_FAILED",
+                "segment state could not be restored after undo",
+                {"segment_id": segment_id, "message": str(exc)},
+            )
+
+        with self._lock:
+            # A newer undo/reset/submit owns the segment now; it re-establishes state.
+            if segment.latest_request_seq == undo_seq:
+                segment.state = (
+                    SegmentState.READY if segment.current_mask_id else
+                    SegmentState.HAS_PROMPTS if segment.prompts else
+                    SegmentState.EMPTY
+                )
+                segment.updated_at = utc_now()
+                self._publish_event_locked(session_id, "segment.updated", self._segment_payload(segment))
+                if segment.current_mask_id:
+                    self._publish_event_locked(session_id, "mask.ready", {
+                        "segment_id": segment.segment_id,
+                        "revision": segment.current_revision,
+                        "mask_id": segment.current_mask_id,
+                        "restored": True,
+                    })
+        return segment, removed_prompt_count
+
+    @staticmethod
+    def _segment_payload(segment: SegmentRecord) -> dict:
+        return {
+            "segment_id": segment.segment_id,
+            "state": segment.state.value,
+            "current_revision": segment.current_revision,
+            "current_mask_id": segment.current_mask_id,
+        }
 
     def submit_prompts(
         self,
@@ -433,6 +561,19 @@ class SegmentationService:
                 segment.current_revision = revision
                 segment.current_mask_id = mask_id
                 segment.state = SegmentState.READY
+                # Record undo history. An earlier undo may have rewound to a revision
+                # whose number this job now reuses, so drop superseded entries (their
+                # mask files are overwritten anyway) and their cached arrays.
+                for superseded in [r for r in segment.revisions if r.revision >= revision]:
+                    self._mask_arrays.pop(superseded.mask_id, None)
+                segment.revisions = [r for r in segment.revisions if r.revision < revision]
+                segment.revisions.append(
+                    SegmentRevisionRecord(
+                        revision=revision,
+                        mask_id=mask_id,
+                        prompt_count=len(segment.prompts),
+                    )
+                )
                 segment.updated_at = utc_now()
                 job.state = JobState.SUCCEEDED
                 job.progress = 1.0

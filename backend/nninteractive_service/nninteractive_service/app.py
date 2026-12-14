@@ -148,6 +148,13 @@ def create_app() -> FastAPI:
     def reset_segment(session_id: str, segment_id: str, payload: SegmentResetRequest):
         return to_dict(service.reset_segment(session_id, segment_id, payload.clear_prompts, payload.clear_masks))
 
+    @app.post(f"{prefix}/sessions/{{session_id}}/segments/{{segment_id}}/undo")
+    def undo_segment(session_id: str, segment_id: str):
+        segment, removed_prompt_count = service.undo_segment(session_id, segment_id)
+        body = to_dict(segment)
+        body["removed_prompt_count"] = removed_prompt_count
+        return body
+
     @app.post(f"{prefix}/sessions/{{session_id}}/active-segment")
     def set_active_segment(session_id: str, payload: dict):
         return to_dict(service.set_active_segment(session_id, payload.get("segment_id")))

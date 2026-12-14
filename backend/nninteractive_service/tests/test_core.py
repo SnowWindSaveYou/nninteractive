@@ -174,6 +174,139 @@ class CoreServiceTests(unittest.TestCase):
             self.assertEqual(canceled.state.value, "canceled")
             self.assertIsNone(service.get_segment(session.session_id, segment.segment_id).current_mask_id)
 
+    def test_undo_restores_previous_revision_and_drops_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = SegmentationService(Storage(Path(tmp)), MockInferenceEngine())
+            service.register_case("case_001", "mock://demo", [16, 32, 32], None, None, None)
+            session = service.create_session("case_001", "tester")
+            segment = service.create_segment(session.session_id, "target", 1, [1, 0, 0, 1])
+            first = service.submit_prompts(
+                session.session_id,
+                segment.segment_id,
+                0,
+                [{"type": "point", "polarity": "positive", "coordinate_system": "zyx_index", "point": [4, 8, 8]}],
+                True,
+            )
+            first = wait_job(service, first.job_id)
+            self.assertEqual(first.state.value, "succeeded")
+            first_mask_id = first.result_mask_id
+            second = service.submit_prompts(
+                session.session_id,
+                segment.segment_id,
+                1,
+                [{"type": "point", "polarity": "positive", "coordinate_system": "zyx_index", "point": [12, 24, 24]}],
+                True,
+            )
+            second = wait_job(service, second.job_id)
+            self.assertEqual(second.state.value, "succeeded")
+            self.assertEqual(service.get_segment(session.session_id, segment.segment_id).current_revision, 2)
+
+            undone, removed = service.undo_segment(session.session_id, segment.segment_id)
+            self.assertEqual(removed, 1)
+            self.assertEqual(undone.current_revision, 1)
+            self.assertEqual(undone.current_mask_id, first_mask_id)
+            self.assertEqual(len(undone.prompts), 1)
+            self.assertEqual(undone.state.value, "ready")
+            # The restored mask must still be downloadable.
+            record, data = service.read_mask_bytes(undone.current_mask_id)
+            mask = np.frombuffer(gzip.decompress(data), dtype=np.uint8).reshape(record.shape_zyx)
+            self.assertEqual(int(mask[4, 8, 8]), 1)
+            self.assertEqual(int(mask[12, 24, 24]), 0)
+
+            undone, removed = service.undo_segment(session.session_id, segment.segment_id)
+            self.assertEqual(removed, 1)
+            self.assertEqual(undone.current_revision, 0)
+            self.assertIsNone(undone.current_mask_id)
+            self.assertEqual(len(undone.prompts), 0)
+            self.assertEqual(undone.state.value, "empty")
+
+            with self.assertRaises(Exception) as ctx:
+                service.undo_segment(session.session_id, segment.segment_id)
+            self.assertEqual(getattr(ctx.exception, "code", None), "NOTHING_TO_UNDO")
+
+            # Undo rewound the revision chain: a new prompt starts from revision 0 again.
+            third = service.submit_prompts(
+                session.session_id,
+                segment.segment_id,
+                0,
+                [{"type": "point", "polarity": "positive", "coordinate_system": "zyx_index", "point": [8, 16, 16]}],
+                True,
+            )
+            third = wait_job(service, third.job_id)
+            self.assertEqual(third.state.value, "succeeded")
+            self.assertEqual(third.result_revision, 1)
+
+    def test_undo_discards_pending_prompts_before_touching_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = SegmentationService(Storage(Path(tmp)), MockInferenceEngine())
+            service.register_case("case_001", "mock://demo", [16, 32, 32], None, None, None)
+            session = service.create_session("case_001", "tester")
+            segment = service.create_segment(session.session_id, "target", 1, [1, 0, 0, 1])
+            first = service.submit_prompts(
+                session.session_id,
+                segment.segment_id,
+                0,
+                [{"type": "point", "polarity": "positive", "coordinate_system": "zyx_index", "point": [4, 8, 8]}],
+                True,
+            )
+            first = wait_job(service, first.job_id)
+            pending = service.submit_prompts(
+                session.session_id,
+                segment.segment_id,
+                1,
+                [{"type": "point", "polarity": "negative", "coordinate_system": "zyx_index", "point": [4, 8, 8]}],
+                False,
+            )
+            wait_job(service, pending.job_id)
+
+            undone, removed = service.undo_segment(session.session_id, segment.segment_id)
+            self.assertEqual(removed, 1)
+            self.assertEqual(undone.current_revision, 1)
+            self.assertEqual(undone.current_mask_id, first.result_mask_id)
+            self.assertEqual(len(undone.prompts), 1)
+
+    def test_undo_while_inference_is_running_waits_and_restores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = SegmentationService(Storage(Path(tmp)), SlowMockInferenceEngine())
+            service.register_case("case_001", "mock://demo", [16, 32, 32], None, None, None)
+            session = service.create_session("case_001", "tester")
+            segment = service.create_segment(session.session_id, "target", 1, [1, 0, 0, 1])
+            first = service.submit_prompts(
+                session.session_id,
+                segment.segment_id,
+                0,
+                [{"type": "point", "polarity": "positive", "coordinate_system": "zyx_index", "point": [4, 8, 8]}],
+                True,
+            )
+            first = wait_job(service, first.job_id)
+            running = service.submit_prompts(
+                session.session_id,
+                segment.segment_id,
+                1,
+                [{"type": "point", "polarity": "positive", "coordinate_system": "zyx_index", "point": [12, 24, 24]}],
+                True,
+            )
+            deadline = time.time() + 1.0
+            while time.time() < deadline and service.get_job(running.job_id).state.value != "running":
+                time.sleep(0.01)
+
+            undone, removed = service.undo_segment(session.session_id, segment.segment_id)
+            self.assertEqual(removed, 1)
+            self.assertEqual(undone.current_revision, 1)
+            self.assertEqual(undone.current_mask_id, first.result_mask_id)
+            self.assertIn(wait_job(service, running.job_id).state.value, ("canceled", "stale"))
+            # And the engine state is usable again after the rebuild.
+            resumed = service.submit_prompts(
+                session.session_id,
+                segment.segment_id,
+                1,
+                [{"type": "point", "polarity": "positive", "coordinate_system": "zyx_index", "point": [8, 16, 16]}],
+                True,
+            )
+            resumed = wait_job(service, resumed.job_id)
+            self.assertEqual(resumed.state.value, "succeeded")
+            self.assertEqual(resumed.result_revision, 2)
+
     def test_event_subscription_receives_session_and_segment_events(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = SegmentationService(Storage(Path(tmp)), MockInferenceEngine())

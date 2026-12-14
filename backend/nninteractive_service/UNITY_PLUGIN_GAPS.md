@@ -6,7 +6,7 @@
 
 | 模块 | 功能 |
 |------|------|
-| `NNInteractiveClient` | REST 客户端:health / register case / create session / create segment / submit point/box prompt / poll job / download mask |
+| `NNInteractiveClient` | REST 客户端:health / register case / create session / create segment / submit point/box prompt / poll job / download mask / undo |
 | `NNInteractiveModels` | 请求/响应 DTO,`VoxelPointZYX` / `VoxelBoxZYX` 体素索引结构 |
 | `NNInteractiveMaskCodec` | raw-gzip mask 解压 + shape 校验 |
 | `NNInteractiveUnityTextureUtil` | mask → Texture3D(单色半透) |
@@ -33,10 +33,11 @@
 
 ### P1 — 接口完整性(交互逻辑由集成方实现,插件只补齐服务端已有但客户端未封装的接口)
 
-**4. undo / reset**
-- **重要纠正**:服务端 **没有 undo** —— `service.py` 无 undo 方法,REST 无 undo 路由(C API 的 `nninter_undo` 在 Python 服务端未实现)。要 undo 得服务端先加。
-- reset ✅ 已补:`ResetSegment(clearPrompts, clearMasks)`(清 prompts/masks,非撤销单步)。
-- 若需要真正的 undo(回退上一步),需服务端侧新增 `POST /sessions/{id}/segments/{sid}/undo`。
+**4. undo / reset** ✅ 已补(2026-12)
+- 服务端 `service.undo_segment` + `POST {prefix}/sessions/{id}/segments/{sid}/undo`,客户端 `UndoSegment(sessionId, segmentId, ...)`。
+- 语义两步:① 若存在超出最后一次成功 revision 的待定/在飞/失败 prompt,只删掉这些,保持当前 mask/revision;② 否则弹出最后一次成功 revision,回退到前一个 revision 的 mask 与 prompt 数。两种情况都会 bump `latest_request_seq`、取消该 segment 在跑 job,并在单 worker 上 `engine.restore_state`(不跑推理,按剩余 prompt 重放交互态)。
+- 响应在 segment DTO 基础上多带 `removed_prompt_count`,供合批提交的客户端按条数弹历史。
+- reset ✅ 另补:`ResetSegment(clearPrompts, clearMasks)`(清 prompts/masks,非撤销单步)。
 
 **5. scribble / lasso / 涂鸦交互**
 - **服务端 `_build_prompt` 当前只支持 point/box**:`if prompt_type not in ("point", "box"): raise`。
@@ -76,6 +77,7 @@
 |------|-----------|------|
 | `SetActiveSegment` | POST /sessions/{id}/active-segment | 切换当前交互的 segment |
 | `ResetSegment` | POST .../segments/{sid}/reset | 清 prompts/masks(非 undo) |
+| `UndoSegment` | POST .../segments/{sid}/undo | 撤销上一步(回退 revision / 丢弃未落盘 prompt) |
 | `CancelJob` | POST /jobs/{id}/cancel | 取消正在跑的 job |
 | `CloseSession` | DELETE /sessions/{id} | 关闭 session 释放 GPU |
 | `GetSession` | GET /sessions/{id} | 查 session 状态 |
@@ -86,8 +88,7 @@
 
 ## 仍缺(需服务端先动)
 
-- **undo**:服务端无实现,需新增 `POST .../undo` + service 方法。
 - **scribble/lasso**:服务端 `_build_prompt` 限 point/box,需扩 prompt 类型 + 接收 3D mask。
 - **previous_mask 显式回灌**:REST 未暴露该字段,需服务端确认/补充。
 
-这三个是服务端能力缺口,客户端无法单方面补齐。
+这两个是服务端能力缺口,客户端无法单方面补齐。undo 已完成(见 P1 #4)。

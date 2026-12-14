@@ -87,6 +87,21 @@ class PromptRecord:
 
 
 @dataclass
+class SegmentRevisionRecord:
+    """One successful inference result kept for undo.
+
+    ``prompt_count`` is how many prompts the segment held when that revision
+    was produced; undo truncates ``segment.prompts`` back to the previous
+    entry's count. ``mask_id`` points at the mask array that was current then.
+    """
+
+    revision: int
+    mask_id: str
+    prompt_count: int
+    created_at: str = field(default_factory=utc_now)
+
+
+@dataclass
 class SegmentRecord:
     segment_id: str
     session_id: str
@@ -99,6 +114,7 @@ class SegmentRecord:
     latest_job_id: str | None = None
     latest_request_seq: int = 0
     prompts: list[PromptRecord] = field(default_factory=list)
+    revisions: list[SegmentRevisionRecord] = field(default_factory=list)
     created_at: str = field(default_factory=utc_now)
     updated_at: str = field(default_factory=utc_now)
 

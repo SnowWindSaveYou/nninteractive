@@ -72,6 +72,23 @@ class InferenceEngine(ABC):
     ) -> np.ndarray:
         pass
 
+    @abstractmethod
+    def restore_state(
+        self,
+        session_id: str,
+        segment_id: str,
+        shape_zyx: list[int],
+        prompts: list[PromptRecord],
+        previous_mask: np.ndarray | None,
+    ) -> np.ndarray:
+        """Rebuild the engine's interaction state for ``prompts`` without inference.
+
+        Used by server-side undo: the session is reset, the target buffer is seeded
+        with the mask the segment is being restored to, and every remaining prompt is
+        re-applied with prediction disabled. Returns the mask matching that state.
+        """
+        pass
+
 
 class MockInferenceEngine(InferenceEngine):
     """Deterministic lightweight engine for API and Unity integration testing.
@@ -123,6 +140,18 @@ class MockInferenceEngine(InferenceEngine):
             elif prompt.type == "box":
                 self._apply_box(mask, prompt.payload["box"], prompt.polarity == "positive")
         return mask
+
+    def restore_state(
+        self,
+        session_id: str,
+        segment_id: str,
+        shape_zyx: list[int],
+        prompts: list[PromptRecord],
+        previous_mask: np.ndarray | None,
+    ) -> np.ndarray:
+        # The mock engine has no hidden state: applying every remaining prompt to an
+        # empty mask reproduces the mask of the revision being restored.
+        return self.run_prompts(session_id, segment_id, shape_zyx, prompts, None)
 
     def _apply_point(self, mask: np.ndarray, point_zyx: list[int], positive: bool) -> None:
         z, y, x = point_zyx
@@ -296,6 +325,53 @@ class LocalNNInteractiveEngine(InferenceEngine):
                 raise RuntimeError(f"Unsupported prompt type for local engine: {prompt.type}")
         return nninteractive_target_to_mask_zyx(target).astype(np.uint8, copy=False)
 
+    def restore_state(
+        self,
+        session_id: str,
+        segment_id: str,
+        shape_zyx: list[int],
+        prompts: list[PromptRecord],
+        previous_mask: np.ndarray | None,
+    ) -> np.ndarray:
+        entry = self._entry(session_id)
+        self.load_image(session_id, shape_zyx)
+        session = entry["session"]
+        session.reset_interactions()
+        target = np.zeros(tuple(reversed(shape_zyx)), dtype=np.uint8)
+        if previous_mask is not None:
+            target[:] = mask_zyx_to_nninteractive_target(previous_mask)
+        session.set_target_buffer(target)
+
+        # Re-adding the prompts is bookkeeping: coordinates, polarity and the running
+        # interaction intensity (prompt decay) come out exactly as they would have
+        # while the clicks were originally submitted. The SDK's own single-level undo
+        # is unused by this backend, so suppress its per-interaction snapshots — each
+        # one is a full synchronous blosc2 compression of the interaction tensor.
+        saved_supports_undo = getattr(session, "supports_undo", None)
+        if saved_supports_undo is not None:
+            session.supports_undo = False
+        try:
+            for prompt in prompts:
+                include = prompt.polarity == "positive"
+                if prompt.type == "point":
+                    session.add_point_interaction(
+                        point_zyx_to_xyz(prompt.payload["point"]),
+                        include_interaction=include,
+                        run_prediction=False,
+                    )
+                elif prompt.type == "box":
+                    session.add_bbox_interaction(
+                        box_zyx_to_xyz_pairs(prompt.payload["box"]),
+                        include_interaction=include,
+                        run_prediction=False,
+                    )
+                else:
+                    raise RuntimeError(f"Unsupported prompt type for local engine: {prompt.type}")
+        finally:
+            if saved_supports_undo is not None:
+                session.supports_undo = saved_supports_undo
+        return nninteractive_target_to_mask_zyx(target).astype(np.uint8, copy=False)
+
     def _entry(self, session_id: str) -> dict[str, Any]:
         entry = self.sessions.get(session_id)
         if entry is None:
@@ -402,6 +478,40 @@ class RemoteNNInteractiveEngine(InferenceEngine):
                 remote.add_point_interaction(point_zyx_to_xyz(prompt.payload["point"]), include_interaction=include)
             elif prompt.type == "box":
                 remote.add_bbox_interaction(box_zyx_to_xyz_pairs(prompt.payload["box"]), include_interaction=include)
+            else:
+                raise RuntimeError(f"Unsupported prompt type for remote engine: {prompt.type}")
+        return nninteractive_target_to_mask_zyx(target).astype(np.uint8, copy=False)
+
+    def restore_state(
+        self,
+        session_id: str,
+        segment_id: str,
+        shape_zyx: list[int],
+        prompts: list[PromptRecord],
+        previous_mask: np.ndarray | None,
+    ) -> np.ndarray:
+        entry = self._entry(session_id)
+        self.load_image(session_id, shape_zyx)
+        remote = entry["session"]
+        remote.reset_interactions()
+        target = np.zeros(tuple(reversed(shape_zyx)), dtype=np.uint8)
+        if previous_mask is not None:
+            target[:] = mask_zyx_to_nninteractive_target(previous_mask)
+        remote.set_target_buffer(target)
+        for prompt in prompts:
+            include = prompt.polarity == "positive"
+            if prompt.type == "point":
+                remote.add_point_interaction(
+                    point_zyx_to_xyz(prompt.payload["point"]),
+                    include_interaction=include,
+                    run_prediction=False,
+                )
+            elif prompt.type == "box":
+                remote.add_bbox_interaction(
+                    box_zyx_to_xyz_pairs(prompt.payload["box"]),
+                    include_interaction=include,
+                    run_prediction=False,
+                )
             else:
                 raise RuntimeError(f"Unsupported prompt type for remote engine: {prompt.type}")
         return nninteractive_target_to_mask_zyx(target).astype(np.uint8, copy=False)
