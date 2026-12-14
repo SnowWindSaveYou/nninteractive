@@ -201,6 +201,16 @@ namespace NNInteractiveUnity
         public int[] shapeZYX;
         public byte[] dataZYX;
 
+        // ---- timing (perf diagnostics) ------------------------------------
+        /// <summary>Wall time of the HTTP transfer, in seconds.</summary>
+        public float downloadSeconds;
+        /// <summary>Gzip decompression + length validation, in seconds.</summary>
+        public float decodeSeconds;
+        /// <summary>X/Y layout flip, in seconds.</summary>
+        public float flipSeconds;
+        /// <summary>Compressed payload size received, in bytes.</summary>
+        public int compressedBytes;
+
         public int Index(int z, int y, int x)
         {
             return z * (shapeZYX[1] * shapeZYX[2]) + y * shapeZYX[2] + x;

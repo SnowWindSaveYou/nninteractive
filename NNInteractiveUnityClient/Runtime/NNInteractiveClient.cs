@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Networking;
@@ -183,6 +184,26 @@ namespace NNInteractiveUnity
             yield return SendJson($"/sessions/{sessionId}/segments/{segmentId}/prompts", json, onSuccess, onError);
         }
 
+        /// <summary>
+        /// Submit several point prompts in ONE request. The backend runs a single
+        /// inference job over the whole list (segment.prompts is cumulative), so a
+        /// burst of clicks can be coalesced into one round trip instead of one job
+        /// per click. <paramref name="points"/> and <paramref name="positives"/>
+        /// must have the same length; all prompts share <paramref name="baseRevision"/>.
+        /// </summary>
+        public IEnumerator SubmitPointPrompts(
+            string sessionId,
+            string segmentId,
+            int baseRevision,
+            IReadOnlyList<VoxelPointZYX> points,
+            IReadOnlyList<bool> positives,
+            Action<JobResponse> onSuccess,
+            Action<string> onError)
+        {
+            var json = BuildPointPromptsJson(baseRevision, points, positives);
+            yield return SendJson($"/sessions/{sessionId}/segments/{segmentId}/prompts", json, onSuccess, onError);
+        }
+
         public IEnumerator SubmitBoxPrompt(
             string sessionId,
             string segmentId,
@@ -287,7 +308,9 @@ namespace NNInteractiveUnity
         {
             using (var req = UnityWebRequest.Get(Url($"/masks/{maskId}?format=raw-gzip")))
             {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
                 yield return req.SendWebRequest();
+                float downloadSeconds = (float)sw.Elapsed.TotalSeconds;
                 if (IsError(req))
                 {
                     onError?.Invoke(ErrorText(req));
@@ -296,11 +319,13 @@ namespace NNInteractiveUnity
 
                 try
                 {
+                    sw.Restart();
                     var gzipBytes = req.downloadHandler.data;
                     var raw = NNInteractiveMaskCodec.DecompressGzip(gzipBytes);
                     var shape = NNInteractiveMaskCodec.ParseShapeZYX(req.GetResponseHeader("X-Mask-Shape-ZYX"));
                     NNInteractiveMaskCodec.ValidateRawMaskLength(raw, shape);
                     var revisionHeader = req.GetResponseHeader("X-Mask-Revision");
+                    float decodeSeconds = (float)sw.Elapsed.TotalSeconds;
                     // Flip X and Y to match Unity-internal voxel layout.
                     //
                     // The backend stores the mask in the same layout as the source
@@ -313,13 +338,19 @@ namespace NNInteractiveUnity
                     //
                     // Done here (in the plugin) so all callers receive a mask that
                     // already matches Unity's voxel layout.
+                    sw.Restart();
                     raw = FlipXY(raw, shape);
+                    float flipSeconds = (float)sw.Elapsed.TotalSeconds;
                     var result = new DownloadedMask
                     {
                         maskId = req.GetResponseHeader("X-Mask-Id") ?? maskId,
                         revision = string.IsNullOrEmpty(revisionHeader) ? 0 : int.Parse(revisionHeader),
                         shapeZYX = shape,
-                        dataZYX = raw
+                        dataZYX = raw,
+                        downloadSeconds = downloadSeconds,
+                        decodeSeconds = decodeSeconds,
+                        flipSeconds = flipSeconds,
+                        compressedBytes = gzipBytes?.Length ?? 0
                     };
                     onSuccess?.Invoke(result);
                 }
@@ -464,17 +495,46 @@ namespace NNInteractiveUnity
 
         private static string BuildPointPromptJson(int baseRevision, VoxelPointZYX point, bool positive)
         {
-            var polarity = positive ? "positive" : "negative";
             return "{"
                 + $"\"base_revision\":{baseRevision},"
                 + "\"run_inference\":true,"
                 + "\"mode\":\"interactive\","
-                + "\"prompts\":[{"
+                + "\"prompts\":["
+                + BuildPointPromptEntry(point, positive)
+                + "]"
+                + "}";
+        }
+
+        /// <summary>One request, several point prompts: prompts[] carries them all
+        /// in order, so the backend runs ONE job covering the whole list.</summary>
+        private static string BuildPointPromptsJson(int baseRevision, IReadOnlyList<VoxelPointZYX> points, IReadOnlyList<bool> positives)
+        {
+            if (points == null || positives == null || points.Count != positives.Count)
+                throw new ArgumentException("points/positives must be non-null and the same length");
+
+            var sb = new StringBuilder();
+            sb.Append("{");
+            sb.Append($"\"base_revision\":{baseRevision},");
+            sb.Append("\"run_inference\":true,");
+            sb.Append("\"mode\":\"interactive\",");
+            sb.Append("\"prompts\":[");
+            for (int i = 0; i < points.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(BuildPointPromptEntry(points[i], positives[i]));
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        private static string BuildPointPromptEntry(VoxelPointZYX point, bool positive)
+        {
+            var polarity = positive ? "positive" : "negative";
+            return "{"
                 + "\"type\":\"point\","
                 + $"\"polarity\":\"{polarity}\","
                 + "\"coordinate_system\":\"zyx_index\","
                 + $"\"point\":[{point.z},{point.y},{point.x}]"
-                + "}]"
                 + "}";
         }
 
